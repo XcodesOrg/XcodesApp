@@ -35,6 +35,43 @@ class AppStateUpdateTests: XCTestCase {
         subject = AppState()
     }
 
+    func test_ListSearchShowsMatchesDirectlyAndRestoresGroupingWhenCleared() {
+        let xcodes = ["27.0.0+27A1", "27.0.0-beta.2+27A2", "27.0.0-beta.1+27A0", "26.5.0+17E1"].map {
+            Xcode(version: Version($0)!, installState: .notInstalled, selected: false, icon: nil)
+        }
+        let entries = xcodes.enumerated().map { XcodeListEntry(index: $0.offset, xcode: $0.element) }
+        var snapshot = XcodeListSnapshot(xcodes: entries, allXcodes: xcodes)
+        let expansion = XcodeListExpansion(majorVersions: [26], minorVersions: ["26.5"])
+        let initialRows = snapshot.rows(expansion: expansion).map(\.id)
+        XCTAssertNil(snapshot.flatEntries(grouped: true))
+
+        snapshot.search("  bEtA ")
+        for grouped in [true, false] {
+            XCTAssertEqual(snapshot.flatEntries(grouped: grouped)?.map(\.xcode.id), [xcodes[1].id, xcodes[2].id])
+        }
+        snapshot.search("27.0 beta 2")
+        XCTAssertEqual(snapshot.flatEntries(grouped: true)?.map(\.xcode.id), [xcodes[1].id])
+        snapshot.search("no matches")
+        XCTAssertEqual(snapshot.flatEntries(grouped: true)?.count, 0)
+
+        snapshot.search("  ")
+        XCTAssertNil(snapshot.flatEntries(grouped: true))
+        XCTAssertEqual(snapshot.rows(expansion: expansion).map(\.id), initialRows)
+        XCTAssertEqual(snapshot.flatEntries(grouped: false)?.map(\.xcode.id), xcodes.map(\.id))
+    }
+
+    func test_ListSearchUsesFilteredEntriesWhenCatalogRefreshes() {
+        let release = Xcode(version: Version("27.0.0")!, installState: .notInstalled, selected: false, icon: nil)
+        let beta = Xcode(version: Version("27.0.0-beta.2")!, installState: .notInstalled, selected: false, icon: nil)
+        let excluded = Xcode(version: Version("26.5.0-beta.1")!, installState: .notInstalled, selected: false, icon: nil)
+        let snapshot = XcodeListSnapshot(
+            xcodes: [XcodeListEntry(index: 0, xcode: release), XcodeListEntry(index: 1, xcode: beta)],
+            allXcodes: [release, beta, excluded],
+            searchText: "beta"
+        )
+        XCTAssertEqual(snapshot.flatEntries(grouped: true)?.map(\.xcode.id), [beta.id])
+    }
+
     func test_GroupedListExpansion_OnlyRemovesDescendantsOfCollapsedMajor() {
         var expansion = XcodeListExpansion(majorVersions: [26, 27], minorVersions: ["26.5", "26.6", "27.0"])
         expansion.toggleMajor(26, minorIDs: ["26.5", "26.6"])
@@ -50,7 +87,7 @@ class AppStateUpdateTests: XCTestCase {
             Xcode(version: Version($0)!, installState: .notInstalled, selected: false, icon: nil)
         }
         let entries = xcodes.enumerated().map { XcodeListEntry(index: $0.offset, xcode: $0.element) }
-        let snapshot = XcodeGroupedListSnapshot(xcodes: entries, allXcodes: xcodes)
+        let snapshot = XcodeListSnapshot(xcodes: entries, allXcodes: xcodes)
         var expansion = XcodeListExpansion(majorVersions: [], minorVersions: [])
         XCTAssertEqual(snapshot.rows(expansion: expansion).map(\.id), ["major-27", "major-26"])
 
@@ -65,7 +102,7 @@ class AppStateUpdateTests: XCTestCase {
         XCTAssertEqual(entry.xcode.id, xcodes[1].id)
         let versionID = expandedRows[3].id
         let reindexed = xcodes.reversed().enumerated().map { XcodeListEntry(index: $0.offset, xcode: $0.element) }
-        let refreshed = XcodeGroupedListSnapshot(xcodes: reindexed, allXcodes: xcodes)
+        let refreshed = XcodeListSnapshot(xcodes: reindexed, allXcodes: xcodes)
         XCTAssertEqual(refreshed.rows(expansion: expansion)[3].id, versionID)
         expansion.toggleMinor("26.6")
         XCTAssertEqual(snapshot.rows(expansion: expansion).count, 4)
@@ -75,7 +112,7 @@ class AppStateUpdateTests: XCTestCase {
         let stable = Xcode(version: Version("27.0.0+27A1")!, installState: .notInstalled, selected: false, icon: nil)
         let activeBeta = Xcode(version: Version("27.0.0-beta.6+27A0")!, installState: .installed(Path("/Applications/Xcode-Beta.app")!), selected: true, icon: nil)
         let xcodes = [stable, activeBeta]
-        let snapshot = XcodeGroupedListSnapshot(xcodes: xcodes.enumerated().map { XcodeListEntry(index: $0.offset, xcode: $0.element) }, allXcodes: xcodes)
+        let snapshot = XcodeListSnapshot(xcodes: xcodes.enumerated().map { XcodeListEntry(index: $0.offset, xcode: $0.element) }, allXcodes: xcodes)
         let summary = try XCTUnwrap(snapshot.majors.first?.summary)
         XCTAssertEqual(summary.latestRelease?.id, stable.id)
         XCTAssertEqual(summary.selectedVersion?.id, activeBeta.id)

@@ -12,8 +12,7 @@ struct XcodeListView: View {
     private let isInstalledOnly: Bool
     @AppStorage(PreferenceKey.allowedMajorVersions.rawValue) private var allowedMajorVersions = Int.max
     @State private var expansion = XcodeListExpansion()
-    @State private var visibleXcodes: [XcodeListEntry] = []
-    @State private var groupedSnapshot = XcodeGroupedListSnapshot(xcodes: [], allXcodes: [])
+    @State private var snapshot = XcodeListSnapshot(xcodes: [], allXcodes: [])
 
     init(selectedXcodeID: Binding<Xcode.ID?>, searchText: String, category: XcodeListCategory, isInstalledOnly: Bool, architecture: XcodeListArchitecture) {
         self._selectedXcodeID = selectedXcodeID
@@ -32,24 +31,22 @@ struct XcodeListView: View {
                 versionFilter: category.versionFilter,
                 architectureFilters: architecture.architectureFilters,
                 allowedMajorVersions: allowedMajorVersions,
-                searchText: searchText,
                 installedOnly: isInstalledOnly
             ), item: \.listItem)
-        let snapshot = XcodeGroupedListSnapshot(xcodes: entries, allXcodes: allXcodes)
-        withAnimation(visibleXcodes.isEmpty ? nil : .easeInOut(duration: 0.18)) {
-            visibleXcodes = entries
-            groupedSnapshot = snapshot
+        let updated = XcodeListSnapshot(xcodes: entries, allXcodes: allXcodes, searchText: searchText)
+        withAnimation(snapshot.entries.isEmpty ? nil : .easeInOut(duration: 0.18)) {
+            snapshot = updated
         }
     }
 
-    private func latestReleaseForSelectedPrerelease(_ xcode: Xcode) -> Xcode? {
-        appState.allXcodes.latestReleaseForSelectedPrerelease(xcode)
+    private var flatEntries: [XcodeListEntry]? {
+        snapshot.flatEntries(grouped: appState.enableGroupedXcodeList)
     }
     
     /// Version rows in display order, for moving the selection with the arrow keys
     private var selectableXcodeIDs: [Xcode.ID] {
-        guard appState.enableGroupedXcodeList else { return visibleXcodes.map(\.xcode.id) }
-        return groupedSnapshot.rows(expansion: expansion).compactMap { row in
+        if let flatEntries { return flatEntries.map(\.xcode.id) }
+        return snapshot.rows(expansion: expansion).compactMap { row in
             if case let .version(entry, _, _, _) = row { return entry.xcode.id }
             return nil
         }
@@ -70,28 +67,28 @@ struct XcodeListView: View {
         // Selection is drawn by the rows (SelectableRow) rather than List(selection:), because the sidebar's
         // system highlight can't be restyled and left tags and secondary text hard to read.
         List {
-            if appState.enableGroupedXcodeList {
-                GroupedXcodeListContent(
-                    snapshot: groupedSnapshot,
-                    expansion: $expansion,
-                    selectedXcodeID: $selectedXcodeID,
-                    appState: appState
-                )
-            } else {
-                ForEach(visibleXcodes) { entry in
+            if let flatEntries {
+                ForEach(flatEntries) { entry in
                     XcodeListViewRow(
                         xcode: entry.xcode,
                         selected: selectedXcodeID == entry.xcode.id,
                         appState: appState,
-                        latestReleaseForSelectedPrerelease: latestReleaseForSelectedPrerelease(entry.xcode),
-                        isLatestRelease: entry.xcode.version.isNotPrerelease && groupedSnapshot.latestStableVersion.map { entry.xcode.version.isEquivalent(to: $0) } == true
+                        latestReleaseForSelectedPrerelease: snapshot.replacements[entry.xcode.id],
+                        isLatestRelease: entry.xcode.version.isNotPrerelease && snapshot.latestStableVersion.map { entry.xcode.version.isEquivalent(to: $0) } == true
                     )
-                        .selectableRow(isSelected: selectedXcodeID == entry.xcode.id) { selectedXcodeID = entry.xcode.id }
+                    .selectableRow(isSelected: selectedXcodeID == entry.xcode.id) { selectedXcodeID = entry.xcode.id }
                 }
+            } else {
+                GroupedXcodeListContent(
+                    snapshot: snapshot,
+                    expansion: $expansion,
+                    selectedXcodeID: $selectedXcodeID,
+                    appState: appState
+                )
             }
         }
         .onReceive(appState.$allXcodes) { updateListSnapshot(xcodes: $0) }
-        .onChange(of: searchText) { updateListSnapshot() }
+        .onChange(of: searchText) { snapshot.search(searchText) }
         .onChange(of: category) { updateListSnapshot() }
         .onChange(of: architecture) { updateListSnapshot() }
         .onChange(of: isInstalledOnly) { updateListSnapshot() }
@@ -156,8 +153,8 @@ struct XcodeListExpansion: Equatable, Hashable {
     }
 }
 
-/// Build summaries only when the dataset or filters change, not when a group opens.
-struct XcodeGroupedListSnapshot {
+/// Reuse group summaries while expanding groups or typing a search.
+struct XcodeListSnapshot {
     struct Summary {
         let displayName: String
         let latestRelease: Xcode?
@@ -168,6 +165,7 @@ struct XcodeGroupedListSnapshot {
         let versionCount: Int
         let tag: ReleaseTagView?
 
+        @MainActor
         init(versions: [Xcode], displayName: String, latestSelectableRelease: Xcode?, latestStableVersion: Version?, isMajor: Bool) {
             self.displayName = displayName
             latestRelease = versions.latestRelease
@@ -212,11 +210,15 @@ struct XcodeGroupedListSnapshot {
         }
     }
 
+    let entries: [XcodeListEntry]
     let majors: [Major]
     let latestStableVersion: Version?
-    private let replacements: [Xcode.ID: Xcode]
+    fileprivate let replacements: [Xcode.ID: Xcode]
+    private var searchResults: [XcodeListEntry]?
 
-    init(xcodes: [XcodeListEntry], allXcodes: [Xcode]) {
+    @MainActor
+    init(xcodes: [XcodeListEntry], allXcodes: [Xcode], searchText: String = "") {
+        entries = xcodes
         let latestStable = allXcodes.latestRelease?.version
         latestStableVersion = latestStable
         replacements = Dictionary(allXcodes.compactMap { xcode in
@@ -235,6 +237,18 @@ struct XcodeGroupedListSnapshot {
                 }
             )
         }
+        search(searchText)
+    }
+
+    mutating func search(_ text: String) {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchResults = query.isEmpty ? nil : entries.filter { $0.xcode.description.localizedStandardContains(query) }
+    }
+
+    /// Show matches directly, even inside collapsed groups. An empty result is still an active search.
+    func flatEntries(grouped: Bool) -> [XcodeListEntry]? {
+        if let searchResults { return searchResults }
+        return grouped ? nil : entries
     }
 
     func rows(expansion: XcodeListExpansion) -> [Row] {
@@ -258,7 +272,7 @@ struct XcodeGroupedListSnapshot {
 }
 
 private struct GroupedXcodeListContent: View {
-    let snapshot: XcodeGroupedListSnapshot
+    let snapshot: XcodeListSnapshot
     @Binding var expansion: XcodeListExpansion
     @Binding var selectedXcodeID: Xcode.ID?
     let appState: AppState
@@ -299,7 +313,7 @@ private struct GroupedXcodeListContent: View {
         }
     }
 
-    private func groupRow(_ summary: XcodeGroupedListSnapshot.Summary, expanded: Bool, level: Int, toggle: @escaping () -> Void) -> some View {
+    private func groupRow(_ summary: XcodeListSnapshot.Summary, expanded: Bool, level: Int, toggle: @escaping () -> Void) -> some View {
         XcodeVersionGroupRow(
             displayName: summary.displayName,
             latestRelease: summary.latestRelease,
