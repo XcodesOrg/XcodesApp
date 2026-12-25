@@ -448,9 +448,9 @@ private struct XcodeVersionGroupRow: View {
             if !isExpanded {
                 HStack(spacing: 8) {
                     selectControl
-                    installControl
-                        // Same column width as the Install/Open buttons, so the progress ring lines up with them
-                        .frame(minWidth: 67)
+                    if let target = installingVersion ?? latestRelease {
+                        XcodeInstallButton(xcode: target, appState: appState)
+                    }
                 }
                 .fixedSize()
             }
@@ -588,34 +588,6 @@ private struct XcodeVersionGroupRow: View {
             }
         case .installing, .uninstalling, .none:
             return Text(verbatim: "\(selectedVersion.description) selected, \(latestRelease.description) available.")
-        }
-    }
-
-    @ViewBuilder
-    private var installControl: some View {
-        if let installingVersion,
-           case let .installing(installationStep) = installingVersion.installState {
-            InstallationStepRowView(
-                installationStep: installationStep,
-                cancel: { appState.presentedAlert = .cancelInstall(xcode: installingVersion) }
-            )
-        } else if let latestRelease {
-            switch latestRelease.installState {
-            case .installed:
-                Button("Open") { appState.open(xcode: latestRelease) }
-                    .textCase(.uppercase)
-                    .buttonStyle(AppStoreButtonStyle(primary: true, highlighted: false))
-                    .help("OpenDescription")
-            case .notInstalled:
-                Button("Install") {
-                    appState.checkMinVersionAndInstall(id: latestRelease.id)
-                }
-                .textCase(.uppercase)
-                .buttonStyle(AppStoreButtonStyle(primary: false, highlighted: false))
-                .help("InstallDescription")
-            case .installing, .uninstalling:
-                EmptyView()
-            }
         }
     }
 }
