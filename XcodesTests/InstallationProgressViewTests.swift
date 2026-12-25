@@ -1,11 +1,33 @@
 import Cocoa
+import struct Path.Path
 import SwiftUI
 import XCTest
+import XcodesKit
 
 @testable import Xcodes
 
 @MainActor
 final class InstallationProgressViewTests: XCTestCase {
+    func testRowButtonKeepsItsSizeAcrossInstallationStates() {
+        let path = Path("/Applications/Xcode.app")!
+        let states: [XcodeInstallState] = [
+            .notInstalled, .installing(.authenticating),
+            .installing(.downloading(progress: Progress(totalUnitCount: 100))),
+            .installing(.finishing), .installed(path), .uninstalling(path)
+        ]
+
+        for language in ["en", "de"] {
+            let sizes = states.map { state in
+                let button = XcodeInstallButton(state: state, action: {})
+                    .environment(\.locale, Locale(identifier: language))
+                    .fixedSize()
+                return NSHostingView(rootView: button).fittingSize
+            }
+            XCTAssertGreaterThanOrEqual(sizes[0].width, 67)
+            XCTAssertTrue(sizes.allSatisfy { $0 == sizes[0] }, "\(language): \(sizes)")
+        }
+    }
+
     func testXcodeDetailUsesReplacementDownloadProgress() {
         assertUsesReplacementProgress { progress in
             InstallationStepDetailView(installationStep: .downloading(progress: progress))
@@ -16,7 +38,7 @@ final class InstallationProgressViewTests: XCTestCase {
         func row(completed: Int64) -> some View {
             let progress = Progress(totalUnitCount: 100)
             progress.completedUnitCount = completed
-            return InstallationStepRowView(installationStep: .downloading(progress: progress), cancel: {})
+            return XcodeInstallButton(state: .installing(.downloading(progress: progress)), action: {})
                 .accentColor(Color(red: 1, green: 0, blue: 0))
                 .transaction { $0.animation = nil }
         }

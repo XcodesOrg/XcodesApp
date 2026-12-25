@@ -68,6 +68,7 @@ struct XcodeListViewRow: View {
                     Text(verbatim: caption)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .contentTransition(.identity)
                         .lineLimit(1)
                 }
             }
@@ -75,9 +76,7 @@ struct XcodeListViewRow: View {
 
             HStack(spacing: 8) {
                 selectControl(for: xcode)
-                installControl(for: xcode)
-                    // Same column width as the Install/Open buttons, so the progress ring lines up with them
-                    .frame(minWidth: 67)
+                XcodeInstallButton(xcode: installTarget, appState: appState)
             }
             .fixedSize()
         }
@@ -207,41 +206,13 @@ struct XcodeListViewRow: View {
         }
     }
 
-    @ViewBuilder
-    private func installControl(for xcode: Xcode) -> some View {
+    private var installTarget: Xcode {
         if let latestReleaseForSelectedPrerelease,
            xcode.selected,
            latestReleaseForSelectedPrerelease.installState == .notInstalled {
-            InstallButton(xcode: latestReleaseForSelectedPrerelease)
-                .textCase(.uppercase)
-                .buttonStyle(AppStoreButtonStyle(primary: false, highlighted: false))
-        } else {
-            installStateControl(for: xcode)
+            return latestReleaseForSelectedPrerelease
         }
-    }
-
-    @ViewBuilder
-    private func installStateControl(for xcode: Xcode) -> some View {
-        switch xcode.installState {
-        case .installed:
-            Button("Open") { appState.open(xcode: xcode) }
-                .textCase(.uppercase)
-                .buttonStyle(AppStoreButtonStyle(primary: true, highlighted: false))
-                .help("OpenDescription")
-        case .notInstalled:
-            InstallButton(xcode: xcode)
-                .textCase(.uppercase)
-                .buttonStyle(AppStoreButtonStyle(primary: false, highlighted: false))
-        case let .installing(installationStep):
-            InstallationStepRowView(
-                installationStep: installationStep,
-                cancel: { appState.presentedAlert = .cancelInstall(xcode: xcode) }
-            )
-        case .uninstalling:
-            InstallProgressRing(fractionCompleted: nil, showsStopGlyph: false)
-                .frame(minWidth: 65)
-                .help("Uninstalling")
-        }
+        return xcode
     }
 
     private var staleSelectedHelpText: Text {
