@@ -168,6 +168,7 @@ public struct Network: Sendable {
         downloadTaskAsync(url, saveLocation, resumeData)
     }
     
+    var authenticate: @Sendable (String, String?) async throws -> AuthenticationState
     public var validateSessionAsync: @Sendable () async throws -> AuthenticationState
 
     public var signout: @Sendable () -> Void
@@ -192,6 +193,7 @@ public struct Network: Sendable {
         self.downloadTaskAsync = downloadTaskAsync ?? { url, saveLocation, resumeData in
             loginClient.urlSession.downloadTaskAsync(with: url, to: saveLocation, resumingWith: resumeData)
         }
+        self.authenticate = loginClient.authenticationState(accountName:password:)
         self.validateSessionAsync = validateSessionAsync ?? {
             try await loginClient.validateSession()
         }
@@ -207,6 +209,7 @@ public struct Network: Sendable {
         self.downloadTaskAsync = { url, saveLocation, resumeData in
             loginClient.urlSession.downloadTaskAsync(with: url, to: saveLocation, resumingWith: resumeData)
         }
+        self.authenticate = loginClient.authenticationState(accountName:password:)
         self.validateSessionAsync = {
             try await loginClient.validateSession()
         }
@@ -222,8 +225,10 @@ public struct Keychain: Sendable {
     }
 
     public var getString: @Sendable (String) throws -> String? = { try keychain.getString($0) }
-    public func getString(_ key: String) throws -> String? {
-        try getString(key)
+    @concurrent
+    public func getString(_ key: String) async throws -> String? {
+        try Task.checkCancellation()
+        return try getString(key)
     }
 
     public var set: @Sendable (String, String) throws -> Void = { try keychain.set($0, key: $1) }
