@@ -1,6 +1,7 @@
 import Combine
 import Cocoa
 import AsyncNetworkService
+import enum KeychainAccess.Status
 @preconcurrency import Path
 import Version
 import XCTest
@@ -627,10 +628,212 @@ class AppStateTests: XCTestCase {
             key == "username" ? "jane@example.com" : nil
         }
         Current.network.validateSessionAsync = { expectedState }
+        Current.keychain.getString = { _ in
+            XCTFail("A valid session should bypass Keychain")
+            return nil
+        }
+        Current.keychain.set = { _, _ in XCTFail("A valid session should bypass Keychain") }
 
         try await subject.restoreAuthenticationStateIfNeeded()
 
         XCTAssertEqual(subject.authenticationState, expectedState)
+    }
+
+    private func mockExpiredSession(
+        loginResult: AuthenticationState? = nil,
+        readPassword: @escaping @Sendable () throws -> String? = { "saved" }
+    ) -> TestLockedBox<[String]> {
+        let calls = TestLockedBox<[String]>([])
+        Current.defaults.string = { $0 == "username" ? "jane@example.com" : nil }
+        Current.network.validateSessionAsync = { throw AuthenticationError.invalidSession }
+        Current.keychain.getString = { key in
+            XCTAssertEqual(key, "jane@example.com")
+            XCTAssertFalse(Thread.isMainThread)
+            calls.withValue { $0.append("read") }
+            return try readPassword()
+        }
+        Current.keychain.set = { _, _ in calls.withValue { $0.append("write") } }
+        Current.network.authenticate = { username, _ in
+            XCTAssertEqual(username, "jane@example.com")
+            calls.withValue { $0.append("login") }
+            if let loginResult { return loginResult }
+            return .authenticated(try JSONDecoder().decode(AppleSession.self, from: Data(#"{"user":{}}"#.utf8)))
+        }
+        return calls
+    }
+
+    func test_RestoreAuthenticationStateIfNeeded_ReusesPasswordWithoutSavingIt() async throws {
+        let calls = mockExpiredSession()
+        Current.network.authenticate = { username, password in
+            XCTAssertEqual(username, "jane@example.com")
+            XCTAssertEqual(password, "saved")
+            return .authenticated(try JSONDecoder().decode(AppleSession.self, from: Data(#"{"user":{}}"#.utf8)))
+        }
+
+        try await subject.restoreAuthenticationStateIfNeeded()
+
+        XCTAssertEqual(calls.read { $0 }, ["read"])
+        guard case .authenticated = subject.authenticationState else { return XCTFail("Expected restored session") }
+    }
+
+    func test_SignInIfNeeded_ConcurrentRefreshSharesRestoration() async throws {
+        let calls = mockExpiredSession()
+        let started = AsyncStream<Void>.makeStream()
+        let resume = AsyncStream<Void>.makeStream()
+        Current.network.validateSessionAsync = {
+            calls.withValue { $0.append("validate") }
+            started.continuation.finish()
+            for await _ in resume.stream {}
+            throw AuthenticationError.notAuthorized
+        }
+
+        let launch = Task { try await subject.restoreAuthenticationStateIfNeeded() }
+        for await _ in started.stream {}
+        resume.continuation.finish()
+        try await subject.signInIfNeededAsync()
+        try await launch.value
+
+        XCTAssertEqual(calls.read { $0 }, ["validate", "read", "login"])
+    }
+
+    func test_SignIn_FailedPasswordDoesNotOverwriteCredentials() async throws {
+        let writes = TestLockedBox<[String]>([])
+        Current.keychain.set = { _, _ in writes.withValue { $0.append("password") } }
+        Current.defaults.set = { _, key in writes.withValue { $0.append(key) } }
+        Current.network.authenticate = { username, _ in
+            throw AuthenticationError.invalidUsernameOrPassword(username: username)
+        }
+
+        do {
+            _ = try await subject.signInAsync(username: "jane@example.com", password: "mistyped")
+            XCTFail("Expected login to fail")
+        } catch AuthenticationError.invalidUsernameOrPassword {}
+
+        XCTAssertEqual(writes.read { $0 }, [])
+    }
+
+    func test_SignInIfNeeded_DenialIsRespectedUntilManualSignIn() async throws {
+        let calls = mockExpiredSession { throw KeychainAccess.Status.userCanceled }
+
+        for _ in 0..<2 {
+            do {
+                try await subject.signInIfNeededAsync()
+                XCTFail("Expected sign-in to be required")
+            } catch AuthenticationError.invalidSession {}
+        }
+        XCTAssertEqual(calls.read { $0 }, ["read"])
+
+        _ = try await subject.signInAsync(username: "jane@example.com", password: "new")
+        XCTAssertEqual(calls.read { $0 }, ["read", "login", "write"])
+        Current.keychain.getString = { _ in
+            calls.withValue { $0.append("read") }
+            return "new"
+        }
+        try await subject.signInIfNeededAsync()
+        XCTAssertEqual(calls.read { $0 }, ["read", "login", "write", "read", "login"])
+    }
+
+    func test_SignInIfNeeded_LeavesTwoFactorPromptInProgress() async throws {
+        let challenge = AuthenticationState.waitingForSecondFactor(
+            .codeSent, AuthOptionsResponse(trustedPhoneNumbers: [], trustedDevices: nil, securityCode: .init(length: 6)),
+            AppleSessionData(serviceKey: "key", sessionID: "session", scnt: "scnt")
+        )
+        let calls = mockExpiredSession(loginResult: challenge)
+
+        _ = try await subject.signInAsync(username: "jane@example.com", password: "new")
+        try await subject.signInIfNeededAsync()
+
+        XCTAssertEqual(calls.read { $0 }, ["login", "write"])
+        XCTAssertEqual(subject.authenticationState, challenge)
+    }
+
+    func test_SignIn_DeniedSaveDoesNotRetryOldPassword() async throws {
+        let calls = mockExpiredSession()
+        Current.keychain.set = { _, _ in throw KeychainAccess.Status.authFailed }
+
+        _ = try await subject.signInAsync(username: "jane@example.com", password: "new")
+        do {
+            try await subject.signInIfNeededAsync()
+            XCTFail("Expected manual sign-in")
+        } catch AuthenticationError.invalidSession {}
+
+        XCTAssertEqual(calls.read { $0 }, ["login"])
+    }
+
+    func test_SignIn_FederatedLoginDoesNotStoreUnusedPassword() async throws {
+        Current.network.authenticate = { _, _ in .waitingForFederatedAuthentication(.init(federated: true)) }
+        Current.keychain.set = { _, _ in XCTFail("Federated sign-in never verifies a password") }
+
+        _ = try await subject.signInAsync(username: "jane@example.com", password: "unused")
+    }
+
+    func test_SignInIfNeeded_CancelledInstallDoesNotReadKeychain() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        Current.defaults.string = { _ in "jane@example.com" }
+        Current.network.validateSessionAsync = {
+            started.continuation.finish()
+            try? await Task.sleep(for: .seconds(2))
+            throw AuthenticationError.invalidSession
+        }
+        Current.keychain.getString = { _ in
+            XCTFail("A cancelled install should not ask for a password")
+            return nil
+        }
+
+        let install = Task { try await subject.signInIfNeededAsync() }
+        for await _ in started.stream {}
+        install.cancel()
+        do {
+            try await install.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+    }
+
+    func test_SignInIfNeeded_BadSavedPasswordIsNotRepeated() async throws {
+        let calls = mockExpiredSession()
+        Current.network.authenticate = { username, _ in
+            throw AuthenticationError.invalidUsernameOrPassword(username: username)
+        }
+
+        do {
+            try await subject.restoreAuthenticationStateIfNeeded()
+            XCTFail("Expected a rejected password")
+        } catch AuthenticationError.invalidUsernameOrPassword {}
+        do {
+            try await subject.signInIfNeededAsync()
+            XCTFail("Expected an expired session")
+        } catch AuthenticationError.invalidSession {}
+
+        XCTAssertEqual(calls.read { $0 }, ["read"])
+    }
+
+    func test_SignOut_CancelsPendingSessionRestoration() async throws {
+        let started = AsyncStream<Void>.makeStream()
+        let resume = AsyncStream<Void>.makeStream()
+        Current.defaults.string = { _ in "jane@example.com" }
+        Current.network.validateSessionAsync = {
+            started.continuation.finish()
+            for await _ in resume.stream {}
+            throw AuthenticationError.invalidSession
+        }
+        Current.keychain.getString = { _ in
+            XCTFail("A stale request must not access Keychain after sign-out")
+            return nil
+        }
+        let removed = TestLockedBox<[String]>([])
+        Current.keychain.remove = { key in removed.withValue { $0.append(key) } }
+
+        let launch = Task { try await subject.restoreAuthenticationStateIfNeeded() }
+        for await _ in started.stream {}
+        subject.signOut()
+        resume.continuation.finish()
+        do {
+            try await launch.value
+            XCTFail("Expected restoration to be cancelled")
+        } catch is CancellationError {}
+
+        XCTAssertEqual(removed.read { $0 }, ["jane@example.com"])
+        XCTAssertEqual(subject.authenticationState, .unauthenticated)
     }
 
     func test_RestoreAuthenticationStateIfNeeded_NetworkFailureDoesNotRetryLogin() async throws {
@@ -657,7 +860,8 @@ class AppStateTests: XCTestCase {
         let removedCredentials = TestLockedBox<[String]>([])
         Current.keychain.remove = { key in removedCredentials.withValue { $0.append(key) } }
         Current.defaults.removeObject = { key in removedCredentials.withValue { $0.append(key) } }
-        Current.network.session = MockURLProtocol.session { _ in throw URLError(.timedOut) }
+        Current.network.authenticate = { _, _ in throw URLError(.timedOut) }
+        Current.keychain.set = { _, _ in XCTFail("A failed request should not replace the saved password") }
 
         do {
             _ = try await subject.signInAsync(username: "jane@example.com", password: "password")

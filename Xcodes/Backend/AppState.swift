@@ -99,6 +99,8 @@ class AppState: ObservableObject {
     private var authenticationRequestID: UUID?
     private var authenticationTask: Task<Void, Never>?
     private var authenticationTaskID: UUID?
+    private var automaticSignIn: (task: Task<Void, Error>, callers: Int)?
+    private var accountRequiringManualSignIn: String?
     @Published var xcodeBeingConfirmedForUninstallation: Xcode?
     @Published var presentedAlert: XcodesAlert?
     @Published var presentedPreferenceAlert: XcodesPreferencesAlert?
@@ -325,6 +327,48 @@ class AppState: ObservableObject {
     }
 
     func signInIfNeededAsync() async throws {
+        try Task.checkCancellation()
+        // Launch, catalog refresh and installs can all discover an expired session together.
+        let task = automaticSignIn?.task ?? Task { try await validateOrRestoreSession() }
+        automaticSignIn = (task, (automaticSignIn?.callers ?? 0) + 1)
+        defer {
+            if automaticSignIn?.task == task { automaticSignIn = nil }
+        }
+        let result = await withTaskCancellationHandler {
+            await task.result
+        } onCancel: {
+            Task { @MainActor in
+                // Cancelling an install must not interrupt another install or a launch restore.
+                guard self.automaticSignIn?.task == task else { return }
+                self.automaticSignIn?.callers -= 1
+                if self.automaticSignIn?.callers == 0 { self.cancelAutomaticSignIn() }
+            }
+        }
+        try Task.checkCancellation()
+        try result.get()
+    }
+
+    private func cancelAutomaticSignIn() {
+        automaticSignIn?.task.cancel()
+        automaticSignIn = nil
+    }
+
+    private func validateOrRestoreSession() async throws {
+        try Task.checkCancellation()
+        if isProcessingAuthRequest, let authenticationTask {
+            await authenticationTask.value
+            try Task.checkCancellation()
+            if case .unauthenticated = authenticationState, let authError { throw authError }
+            return
+        }
+        switch (authenticationState, presentedSheet) {
+        case (.waitingForSecondFactor, .twoFactor), (.waitingForSecondFactor, .securityKeyTouchToConfirm),
+             (.waitingForFederatedAuthentication, .signIn):
+            return
+        default:
+            break
+        }
+
         do {
             let authenticationState = try await validateSessionAsync()
             try Task.checkCancellation()
@@ -333,18 +377,44 @@ class AppState: ObservableObject {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             // A transport failure does not mean the session has expired.
             guard error as? AuthenticationError == .invalidSession || Self.isUnauthorizedInstallError(error) else {
                 throw error
             }
-            guard
-                let username = savedUsername,
-                let password = try? Current.keychain.getString(username)
-            else {
-                throw error
-            }
+            try await signInWithSavedPassword(after: error)
+        }
+    }
 
-            _ = try await signInAsync(username: username, password: password)
+    private func signInWithSavedPassword(after sessionError: Error) async throws {
+        guard let username = savedUsername, username != accountRequiringManualSignIn else { throw sessionError }
+        let password: String?
+        do {
+            password = try await Current.keychain.getString(username)
+        } catch {
+            try Task.checkCancellation()
+            // Respect a denial for this account until manual sign-in or the next launch.
+            if let status = error as? KeychainAccess.Status, status == .userCanceled || status == .authFailed {
+                accountRequiringManualSignIn = username
+            }
+            throw sessionError
+        }
+
+        try Task.checkCancellation()
+        guard let password, !password.isEmpty else { throw sessionError }
+        // Restoring a saved credential must never write it back to Keychain.
+        do {
+            _ = try await performAuthenticationRequest {
+                try await Current.network.authenticate(username, password)
+            }
+        } catch let error as AuthenticationError {
+            switch error {
+            case .invalidUsernameOrPassword, .accountLocked:
+                accountRequiringManualSignIn = username
+            default:
+                break
+            }
+            throw error
         }
     }
 
@@ -361,14 +431,30 @@ class AppState: ObservableObject {
     }
 
     func signInAsync(username: String, password: String?) async throws -> AuthenticationState {
-        if let password, !password.isEmpty {
-            try? Current.keychain.set(password, key: username)
+        try Task.checkCancellation()
+        cancelAutomaticSignIn()
+        let state = try await performAuthenticationRequest {
+            try await Current.network.authenticate(username, password)
+        }
+
+        switch state {
+        case .authenticated, .waitingForSecondFactor:
+            if let password, !password.isEmpty {
+                do {
+                    try Current.keychain.set(password, key: username)
+                    accountRequiringManualSignIn = nil
+                } catch {
+                    // The previous password may still be in Keychain if the user denied the update.
+                    accountRequiringManualSignIn = username
+                }
+            }
+        case .waitingForFederatedAuthentication:
+            accountRequiringManualSignIn = username
+        case .unauthenticated, .notAppleDeveloper:
+            return state
         }
         Current.defaults.set(username, forKey: "username")
-
-        return try await performAuthenticationRequest {
-            try await client.authenticationState(accountName: username, password: password)
-        }
+        return state
     }
 
     func submitFederatedAuthenticationCallback(_ callbackURLString: String) {
@@ -482,11 +568,13 @@ class AppState: ObservableObject {
 
         do {
             let authenticationState = try await operation()
-            guard authenticationRequestID == requestID else { return authenticationState }
+            try Task.checkCancellation()
+            guard authenticationRequestID == requestID else { throw CancellationError() }
             self.authenticationState = authenticationState
             handleAuthenticationFlowSuccess()
             return authenticationState
         } catch {
+            try Task.checkCancellation()
             if !(error is CancellationError), authenticationRequestID == requestID {
                 handleAuthenticationFlowFailure(error)
             }
@@ -530,6 +618,11 @@ class AppState: ObservableObject {
     }
 
     func signOut() {
+        authenticationTask?.cancel()
+        cancelAutomaticSignIn()
+        authenticationRequestID = nil
+        isProcessingAuthRequest = false
+        accountRequiringManualSignIn = nil
         clearLoginCredentials()
         Current.network.signout()
         authenticationState = .unauthenticated
